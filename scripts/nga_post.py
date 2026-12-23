@@ -657,12 +657,6 @@ def do_edit(
 
     prep = client.prepare("modify", fid=fid, tid=tid, pid=pid)
     fid = _to_int(prep.get("fid")) or fid
-    server_append = _to_int(prep.get("modify_append"))
-    if server_append and not append:
-        raise NgaError(
-            "该楼层已超过修改时限，服务端只接受追加：请在命令中加 --append 1（追加到末尾）"
-            "或 --append 2（追加到开头），且 --md 只提供要追加的内容"
-        )
     if subject is None:
         raw_subject = prep.get("subject")
         subject = html.unescape(raw_subject) if isinstance(raw_subject, str) else ""
@@ -717,7 +711,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_edit)
     p_edit.add_argument("--pid", type=int, required=True, help="要编辑的楼层 pid（主楼为 0）")
     p_edit.add_argument("--subject", default=None, help="新标题（仅编辑主楼时需要，默认沿用服务端返回的原标题）")
-    p_edit.add_argument("--append", type=int, choices=(1, 2), default=None, help="超过修改时限时的追加位置：1=末尾，2=开头")
+    p_edit.add_argument("--append", type=int, choices=(1, 2), default=None, help="显式追加位置：1=末尾，2=开头（默认替换全文）")
     return parser
 
 

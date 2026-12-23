@@ -21,7 +21,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          # 需要完整历史以读取 未实装.md 最后一次提交时间
+          # 保留完整历史，便于 rebase 后推送改动
           fetch-depth: 0
 
       - name: Setup Python
@@ -36,8 +36,8 @@ jobs:
           NGA_COOKIE: ${{ secrets.ZHUI_FANG_HEI_HUA }}
         run: python scripts/daily_workflow.py --tid 41437854
 
-      - name: Commit and push catalog changes
-        if: always()
+      - name: Commit and push changes
+        if: success()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

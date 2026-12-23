@@ -5,7 +5,7 @@
     python scripts/edit_unreleased.py --tid 41437854 --pid 779267226
     python scripts/edit_unreleased.py --tid 48157607 --pid 0 --dry-run   # 只转换并打印 BBCode，不联网
     python scripts/edit_unreleased.py --tid 41437854 --pid 779267226 --append 1
-        # 楼层超过修改时限、服务端只允许追加时使用：--append 1（末尾）/ --append 2（开头）
+        # 显式追加：--append 1（末尾）/ --append 2（开头）
 
 可选参数：
     --md <FILE>       指定 Markdown 文件（默认 追放黑话/未实装.md）
@@ -54,7 +54,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--md", default=str(DEFAULT_MD), metavar="FILE", help="Markdown 文件路径（默认 追放黑话/未实装.md）")
     parser.add_argument("--subject", default=None, help="新标题（仅编辑主楼时需要，默认沿用原帖标题）")
     parser.add_argument("--fid", type=int, default=None, help="版面 fid（省略时自动从 read.php 读取）")
-    parser.add_argument("--append", type=int, choices=(1, 2), default=None, help="超过修改时限时的追加位置：1=末尾，2=开头")
+    parser.add_argument("--append", type=int, choices=(1, 2), default=None, help="显式追加位置：1=末尾，2=开头（默认替换全文）")
     parser.add_argument("--cookies", default=None, metavar="FILE", help="Cookie 文件路径")
     parser.add_argument("--base-url", default=None, help="请求基址（省略时自动选择本机转发/官方域名）")
     parser.add_argument("--timeout", type=float, default=60.0, help="请求超时秒数（默认 60）")

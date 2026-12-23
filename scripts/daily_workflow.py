@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """NGA 每日自动维护流程（供 GitHub Actions 调用，也可本地 --dry-run 预演）。
 
-流程（目标主题 tid 默认 41437854）：
-    1. 扫描 追放黑话/正文_{序号}.md，找出未登记在 目录.json 中的文件，
-       按序号从小到大依次执行 add_chapter.py（发新回复并追加 目录.json）；
-    2. 若 目录.json 被修改，执行 edit_toc.py 重新生成 目录.md 并编辑主楼；
-    3. 若以上发帖/编辑操作均未执行，则回查最后一个 正文_{序号}.md 与 未实装.md
-       对应楼层的审核状态；若为「审核中」或「审核未通过」，编辑原楼层内容，
-       在末尾追加一行：
-           [size=10%]{当前时间}，卡审，编辑重新触发审核[/size]
-    所有发帖/编辑操作之间间隔不小于 30 秒。
+主流程（目标主题 tid 默认 41437854）：
+    1. 扫描 追放黑话/正文_{序号}.md，找出未登记在 目录.json 中的文件；
+    2. 缺失章节按序号从小到大依次执行 add_chapter.py（发新回复并追加 目录.json）；
+       add_chapter.py 内部会先用「只看自己」模式从后往前检查是否已有之前发送成功
+       但未登记的对应楼层（按 md 首个 `# 标题` 匹配），有则直接补写 目录.json、跳过发帖；
+    3. 若 目录.json 被修改，仅在本地重新生成 目录.md（不编辑 NGA 主楼）；
+    4. 所有发帖操作之间间隔不小于 30 秒。
 
-未实装与最后一个正文章节的常规内容同步由单独工作流/脚本处理：
-    scripts/sync_changed_floors.py（对比 BBCode 与楼层已有内容）。
+未实装与最后一个正文章节的内容同步、审核状态回查由同步流程处理：
+    scripts/sync_changed_floors.py。
 
 鉴权与基址同 nga_post.py：
     NGA_COOKIE（GitHub Actions Secret）或 cookies.txt；
@@ -22,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import html
 import json
 import re
 import subprocess
@@ -36,14 +33,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from check_audit import check_audit  # noqa: E402
-from md2bbcode import md2bbscode  # noqa: E402
-from nga_post import (  # noqa: E402
-    NgaClient,
-    NgaError,
-    load_cookies,
-    resolve_base_url,
-)
+from edit_toc import build_catalog_md  # noqa: E402
+from nga_post import NgaError, resolve_base_url  # noqa: E402
 
 DEFAULT_TID = 41437854
 DEFAULT_DIR = REPO_ROOT / "追放黑话"
@@ -81,25 +72,11 @@ class Spacer:
                 print(f"[写操作结束] {label}（耗时 {self.last_finished - started:.1f} 秒）", flush=True)
 
 
-def _as_int(value: Any, default: int = 0) -> int:
-    try:
-        return int(str(value).strip())
-    except (TypeError, ValueError):
-        return default
-
-
 def load_catalog(json_path: Path) -> List[Dict[str, Any]]:
     items = json.loads(json_path.read_text(encoding="utf-8"))
     if not isinstance(items, list):
         raise WorkflowError(f"{json_path} 不是 JSON 数组")
     return [item for item in items if isinstance(item, dict)]
-
-
-def find_entry(catalog: List[Dict[str, Any]], md_name: str) -> Optional[Dict[str, Any]]:
-    for item in catalog:
-        if Path(str(item.get("md", ""))).name == md_name:
-            return item
-    return None
 
 
 def find_chapter_files(folder: Path) -> List[Tuple[int, Path]]:
@@ -116,26 +93,6 @@ def find_chapter_files(folder: Path) -> List[Tuple[int, Path]]:
 
 def relative_posix(path: Path) -> str:
     return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
-
-
-def git_last_commit_ts(path: Path) -> int:
-    """取文件在 git 历史中最后一次被提交修改的时间戳（UTC epoch 秒）。"""
-    rel = relative_posix(path)
-    proc = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "log", "-1", "--format=%ct", "--", rel],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode != 0:
-        print(f"[警告] git log 读取 {rel} 失败：{proc.stderr.strip()}", file=sys.stderr)
-        return 0
-    for token in proc.stdout.split():
-        if token.isdigit():
-            return int(token)
-    return 0
 
 
 def run_script(script_name: str, script_args: List[str]) -> Any:
@@ -160,44 +117,6 @@ def run_script(script_name: str, script_args: List[str]) -> Any:
         return None
 
 
-def edit_floor_with_audit_line(
-    client: NgaClient,
-    tid: int,
-    pid: int,
-    md_path: Path,
-    extra_line: str,
-) -> Dict[str, Any]:
-    """编辑原楼层：可整帖编辑时发送原 Markdown+追加行，只允许追加时仅提交追加行。"""
-    fid = client.resolve_fid(tid)
-    prep = client.prepare("modify", fid=fid, tid=tid, pid=pid)
-    fid = _as_int(prep.get("fid"), fid) or fid
-    server_append = _as_int(prep.get("modify_append"), 0)
-
-    if server_append:
-        content = extra_line
-        append: Optional[int] = 1
-    else:
-        md_text = md_path.read_text(encoding="utf-8")
-        content = md2bbscode(md_text).rstrip("\n") + "\n" + extra_line
-        append = None
-
-    raw_subject = prep.get("subject")
-    subject = html.unescape(raw_subject) if isinstance(raw_subject, str) else ""
-    result = client.send_post(
-        "modify",
-        fid=fid,
-        tid=tid,
-        pid=pid,
-        content_bbcode=content,
-        subject=subject,
-        append=append,
-    )
-    result["fid"] = fid
-    result["md_file"] = str(md_path)
-    result["mode"] = "append" if server_append else "replace"
-    return result
-
-
 def format_beijing_time(ts: Optional[float] = None) -> str:
     if ts is None:
         dt = datetime.now(BEIJING)
@@ -207,7 +126,7 @@ def format_beijing_time(ts: Optional[float] = None) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="NGA 每日自动维护流程（增加章节/目录编辑/审核回查）")
+    parser = argparse.ArgumentParser(description="NGA 每日自动维护主流程（增加章节 + 本地更新目录.md，不编辑主楼）")
     parser.add_argument("--tid", type=int, default=DEFAULT_TID, help=f"目标主题 tid（默认 {DEFAULT_TID}）")
     parser.add_argument("--dir", default=str(DEFAULT_DIR), help="目录与章节 Markdown 所在文件夹（默认 追放黑话）")
     parser.add_argument("--cookies", default=None, metavar="FILE", help="Cookie 文件路径（默认 NGA_COOKIE 或 cookies.txt）")
@@ -226,7 +145,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not folder.is_absolute():
         folder = REPO_ROOT / folder
     catalog_json = folder / "目录.json"
-    unreleased_md = folder / "未实装.md"
+    header_md = folder / "目录头.md"
+    catalog_md = folder / "目录.md"
     tid = args.tid
     now = float(args.now) if args.now else time.time()
     dry_run = args.dry_run
@@ -242,12 +162,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         if not catalog_json.is_file():
             raise WorkflowError(f"缺少 {catalog_json}")
-        if not unreleased_md.is_file():
-            raise WorkflowError(f"缺少 {unreleased_md}")
 
         base_url = resolve_base_url(args.base_url)
-        cookies = load_cookies(args.cookies)
-        client = NgaClient(base_url, cookies, timeout=60.0)
         spacer = Spacer(args.min_interval)
         cookie_args: List[str] = []
         if args.cookies:
@@ -260,101 +176,75 @@ def main(argv: Optional[List[str]] = None) -> int:
         chapter_files = find_chapter_files(folder)
         catalog_mds = {Path(str(item.get("md", ""))).name for item in catalog}
         missing = [(num, path) for num, path in chapter_files if path.name not in catalog_mds]
+        had_missing = bool(missing)
 
-        print(f"[1/3] 目标 tid={tid}，正文章节 {len(chapter_files)} 个，目录 {len(catalog)} 项，缺失 {len(missing)} 个")
+        print(f"[1/2] 目标 tid={tid}，正文章节 {len(chapter_files)} 个，目录 {len(catalog)} 项，缺失 {len(missing)} 个")
         summary["missing_chapters"] = [path.name for _, path in missing]
 
+        recovered: List[Dict[str, Any]] = []
         added: List[str] = []
         for num, path in missing:
             rel = relative_posix(path)
             print(f"[增加章节] 序号={num} 文件={rel}")
             if dry_run:
                 with spacer.write(f"add_chapter {path.name}", dry_run=True):
-                    run_script(
+                    result = run_script(
                         "add_chapter.py",
                         ["--tid", tid, "--md", rel, "--dir", str(folder), *cookie_args, "--dry-run"],
                     )
-                added.append(path.name)
             else:
                 with spacer.write(f"add_chapter {path.name}"):
-                    run_script(
+                    result = run_script(
                         "add_chapter.py",
                         ["--tid", tid, "--md", rel, "--dir", str(folder), *cookie_args],
                     )
+            if isinstance(result, dict) and result.get("reused"):
+                entry = result.get("entry") or result.get("entry_preview") or {}
+                recovered.append(
+                    {
+                        "title": entry.get("title", ""),
+                        "pid": result.get("pid") or entry.get("pid"),
+                        "md": path.name,
+                    }
+                )
+                print(
+                    f"[恢复未登记楼层] md={path.name} -> pid={result.get('pid') or entry.get('pid')} "
+                    f"标题={entry.get('title', '')}",
+                    flush=True,
+                )
+            else:
                 added.append(path.name)
+        if recovered:
+            summary["recovered_chapters"] = recovered
 
-        catalog_changed = bool(missing) if dry_run else (catalog_json.read_bytes() != catalog_before)
+        catalog_changed = had_missing if dry_run else (catalog_json.read_bytes() != catalog_before)
         if added:
             summary["operations"].extend(f"add_chapter:{name}" for name in added)
         summary["catalog_changed"] = catalog_changed
 
-        if catalog_changed:
-            print("[2/3] 目录.json 已变更，执行目录编辑")
+        if not header_md.is_file():
+            raise WorkflowError(f"缺少 {header_md}")
+        current_items = load_catalog(catalog_json)
+        if current_items:
+            desired_md_text = build_catalog_md(header_md.read_text(encoding="utf-8"), current_items)
+            existing_md_text = catalog_md.read_text(encoding="utf-8") if catalog_md.is_file() else None
+            md_out_of_sync = existing_md_text != desired_md_text
             if dry_run:
-                print(f"[计划] edit_toc --tid {tid} --dir {folder}")
+                if catalog_changed or md_out_of_sync:
+                    print("[2/2] 目录.json 已变更或 目录.md 不同步，计划重新生成 目录.md（不编辑 NGA 主楼）")
+                    print(f"[计划] 根据 目录.json + 目录头.md 写入 {catalog_md}")
+                else:
+                    print("[2/2] 目录.json 与 目录.md 一致，跳过目录更新")
+            elif md_out_of_sync:
+                catalog_md.write_text(desired_md_text, encoding="utf-8", newline="\n")
+                summary["catalog_md_updated"] = True
+                print("[2/2] 目录.md 与 目录.json 不一致，已重新生成同步（不编辑 NGA 主楼，仅提交仓库改动）")
+            elif catalog_changed:
+                print("[2/2] 目录.json 已变更，目录.md 已同步（不编辑 NGA 主楼，仅提交仓库改动）")
             else:
-                with spacer.write("edit_toc"):
-                    run_script("edit_toc.py", ["--tid", tid, "--dir", str(folder), *cookie_args])
-            summary["operations"].append("edit_toc")
+                print("[2/2] 目录.json 与 目录.md 一致，跳过目录更新")
         else:
-            print("[2/3] 目录.json 未变更，跳过目录编辑")
-
-        # 重新加载目录，供未实装/审核回查使用
-        catalog = load_catalog(catalog_json)
-
-        # 3) 审核状态回查（仅当以上发帖/编辑操作均未执行）
-        if not summary["operations"]:
-            print("[3/3] 未执行发帖/编辑操作，开始审核状态回查")
-            targets: List[Tuple[str, Path, int]] = []
-            seen_pids = set()
-            candidates: List[Tuple[str, Optional[Path]]] = []
-            if chapter_files:
-                candidates.append((f"最后一个正文（{chapter_files[-1][1].name}）", chapter_files[-1][1]))
-            candidates.append(("未实装", unreleased_md))
-            for label, md_path in candidates:
-                if md_path is None:
-                    continue
-                entry = find_entry(catalog, md_path.name)
-                if entry is None or not str(entry.get("pid", "")).isdigit():
-                    print(f"[审核回查] 目录.json 中未找到 {md_path.name} 的有效 pid，跳过")
-                    continue
-                pid = int(entry["pid"])
-                if pid in seen_pids:
-                    continue
-                seen_pids.add(pid)
-                targets.append((label, md_path, pid))
-
-            audit_results: List[Dict[str, Any]] = []
-            for label, md_path, pid in targets:
-                res = check_audit(client, tid, pid)
-                print(f"[审核回查] {label} pid={pid} -> {res.get('status')}（{res.get('status_label')}）")
-                audit_results.append(
-                    {
-                        "label": label,
-                        "md": md_path.name,
-                        "pid": pid,
-                        "status": res.get("status"),
-                        "status_label": res.get("status_label"),
-                        "type": res.get("type"),
-                        "matched_bits": res.get("matched_bits", []),
-                    }
-                )
-                if res.get("status") in ("auditing", "rejected"):
-                    line = (
-                        f"[size=10%]{datetime.now(BEIJING).strftime('%Y-%m-%d %H:%M')}"
-                        "，卡审，编辑重新触发审核[/size]"
-                    )
-                    print(f"[审核回查] 需触发重新审核：{line}")
-                    if dry_run:
-                        print(f"[计划] 编辑 pid={pid} 并在末尾追加上述行")
-                    else:
-                        with spacer.write(f"audit_edit pid={pid}"):
-                            edit_res = edit_floor_with_audit_line(client, tid, pid, md_path, line)
-                            print(json.dumps(edit_res, ensure_ascii=False, indent=2), flush=True)
-                    summary["operations"].append(f"audit_edit:{md_path.name}:{pid}")
-            summary["audit_results"] = audit_results
-        else:
-            print(f"[3/3] 本次已执行写操作 {summary['operations']}，跳过审核状态回查")
+            print("[2/2] 目录.json 为空，跳过目录更新")
 
         summary["base_url"] = base_url
         sys.stdout.buffer.write(
