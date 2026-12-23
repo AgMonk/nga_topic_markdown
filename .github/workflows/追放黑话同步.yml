@@ -1,0 +1,33 @@
+name: 追放黑话同步
+
+on:
+  schedule:
+    # 北京时间每天 22:30（UTC+8）= UTC 14:30
+    - cron: "30 14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zhuifang-heihua-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-floors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run 追放黑话同步
+        env:
+          PYTHONIOENCODING: utf-8
+          NGA_COOKIE: ${{ secrets.ZHUI_FANG_HEI_HUA }}
+        run: python scripts/sync_changed_floors.py --tid 41437854

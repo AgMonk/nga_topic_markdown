@@ -5,17 +5,14 @@
     1. 扫描 追放黑话/正文_{序号}.md，找出未登记在 目录.json 中的文件，
        按序号从小到大依次执行 add_chapter.py（发新回复并追加 目录.json）；
     2. 若 目录.json 被修改，执行 edit_toc.py 重新生成 目录.md 并编辑主楼；
-    3. 若仓库内 追放黑话/未实装.md 在 48 小时内被提交修改，且其对应楼层
-       48 小时内未被编辑（读取楼层 alterinfo 的 E 时间戳），执行 edit_unreleased.py；
-    4. 取 目录.json 中最后一个 正文_{序号}.md，按与未实装相同的逻辑检查同步：
-       楼层发布时间距今必须在 30 天内，且 md 在 48 小时内被提交修改、
-       对应楼层 48 小时内未被编辑，则执行编辑；
-       若第 1 步执行了发新回复操作（增加章节），则跳过本检查；
-    5. 若以上发帖/编辑操作均未执行，则回查最后一个 正文_{序号}.md 与 未实装.md
+    3. 若以上发帖/编辑操作均未执行，则回查最后一个 正文_{序号}.md 与 未实装.md
        对应楼层的审核状态；若为「审核中」或「审核未通过」，编辑原楼层内容，
        在末尾追加一行：
            [size=10%]{当前时间}，卡审，编辑重新触发审核[/size]
-    6. 所有发帖/编辑操作之间间隔不小于 30 秒。
+    所有发帖/编辑操作之间间隔不小于 30 秒。
+
+未实装与最后一个正文章节的常规内容同步由单独工作流/脚本处理：
+    scripts/sync_changed_floors.py（对比 BBCode 与楼层已有内容）。
 
 鉴权与基址同 nga_post.py：
     NGA_COOKIE（GitHub Actions Secret）或 cookies.txt；
@@ -51,12 +48,9 @@ from nga_post import (  # noqa: E402
 DEFAULT_TID = 41437854
 DEFAULT_DIR = REPO_ROOT / "追放黑话"
 BEIJING = timezone(timedelta(hours=8))
-WINDOW_48H = 48 * 3600
-WINDOW_30D = 30 * 24 * 3600
 DEFAULT_INTERVAL = 30.0
 
 CHAPTER_RE = re.compile(r"^正文_(\d+)\.md$")
-EDIT_TIMESTAMP_RE = re.compile(r"\[E(\d+)")
 
 
 class WorkflowError(Exception):
@@ -166,57 +160,6 @@ def run_script(script_name: str, script_args: List[str]) -> Any:
         return None
 
 
-def read_floor_meta(client: NgaClient, tid: int, pid: int) -> Optional[Dict[str, Any]]:
-    """读取指定楼层，返回发布时间与最后编辑时间（alterinfo 的 E 时间戳，缺省用发帖时间）。"""
-    payload = client.request_json(
-        "GET",
-        "read.php",
-        query={"tid": tid, "pid": pid, "__output": 8, "__inchst": "UTF8"},
-    )
-    data = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(data, dict):
-        return None
-    rows = data.get("__R")
-    values = rows.values() if isinstance(rows, dict) else (rows if isinstance(rows, list) else [])
-    for row in values:
-        if isinstance(row, dict) and _as_int(row.get("pid"), -1) == pid:
-            alterinfo = str(row.get("alterinfo") or "")
-            post_ts = _as_int(row.get("postdatetimestamp"), 0)
-            postdate = row.get("postdate")
-            if post_ts <= 0 and isinstance(postdate, str):
-                try:
-                    post_ts = int(datetime.strptime(postdate, "%Y-%m-%d %H:%M").replace(tzinfo=BEIJING).timestamp())
-                except ValueError:
-                    post_ts = 0
-            m = EDIT_TIMESTAMP_RE.search(alterinfo)
-            if m:
-                last_edit = int(m.group(1))
-                source = "alterinfo"
-            else:
-                last_edit = post_ts
-                source = "postdatetimestamp"
-            return {
-                "pid": pid,
-                "type": _as_int(row.get("type"), 0),
-                "post_ts": post_ts,
-                "post_time": format_beijing_time(post_ts) if post_ts else None,
-                "last_edit": last_edit,
-                "last_edit_source": source,
-                "alterinfo": alterinfo,
-                "postdate": postdate,
-            }
-    return None
-
-
-def find_last_chapter_entry(catalog: List[Dict[str, Any]]) -> Optional[Tuple[Dict[str, Any], str]]:
-    """取 目录.json 中按当前顺序最后一个 正文_{序号}.md 条目。"""
-    for item in reversed(catalog):
-        md_name = Path(str(item.get("md", ""))).name
-        if CHAPTER_RE.match(md_name):
-            return item, md_name
-    return None
-
-
 def edit_floor_with_audit_line(
     client: NgaClient,
     tid: int,
@@ -264,7 +207,7 @@ def format_beijing_time(ts: Optional[float] = None) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="NGA 每日自动维护流程（增加章节/目录编辑/未实装编辑/审核回查）")
+    parser = argparse.ArgumentParser(description="NGA 每日自动维护流程（增加章节/目录编辑/审核回查）")
     parser.add_argument("--tid", type=int, default=DEFAULT_TID, help=f"目标主题 tid（默认 {DEFAULT_TID}）")
     parser.add_argument("--dir", default=str(DEFAULT_DIR), help="目录与章节 Markdown 所在文件夹（默认 追放黑话）")
     parser.add_argument("--cookies", default=None, metavar="FILE", help="Cookie 文件路径（默认 NGA_COOKIE 或 cookies.txt）")
@@ -318,7 +261,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         catalog_mds = {Path(str(item.get("md", ""))).name for item in catalog}
         missing = [(num, path) for num, path in chapter_files if path.name not in catalog_mds]
 
-        print(f"[1/5] 目标 tid={tid}，正文章节 {len(chapter_files)} 个，目录 {len(catalog)} 项，缺失 {len(missing)} 个")
+        print(f"[1/3] 目标 tid={tid}，正文章节 {len(chapter_files)} 个，目录 {len(catalog)} 项，缺失 {len(missing)} 个")
         summary["missing_chapters"] = [path.name for _, path in missing]
 
         added: List[str] = []
@@ -346,7 +289,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         summary["catalog_changed"] = catalog_changed
 
         if catalog_changed:
-            print("[2/5] 目录.json 已变更，执行目录编辑")
+            print("[2/3] 目录.json 已变更，执行目录编辑")
             if dry_run:
                 print(f"[计划] edit_toc --tid {tid} --dir {folder}")
             else:
@@ -354,145 +297,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     run_script("edit_toc.py", ["--tid", tid, "--dir", str(folder), *cookie_args])
             summary["operations"].append("edit_toc")
         else:
-            print("[2/5] 目录.json 未变更，跳过目录编辑")
+            print("[2/3] 目录.json 未变更，跳过目录编辑")
 
         # 重新加载目录，供未实装/审核回查使用
         catalog = load_catalog(catalog_json)
 
-        # 3) 未实装编辑
-        print("[3/5] 检查 未实装.md 是否需要在 48 小时窗口内同步")
-        unreleased_info: Dict[str, Any] = {"checked": False, "edited": False}
-        unreleased_entry = find_entry(catalog, "未实装.md")
-        if unreleased_entry is None or not str(unreleased_entry.get("pid", "")).isdigit():
-            print("[未实装] 目录.json 中未找到有效条目，跳过")
-            unreleased_info["reason"] = "catalog_entry_missing"
-        else:
-            unreleased_pid = int(unreleased_entry["pid"])
-            file_ts = git_last_commit_ts(unreleased_md)
-            meta = read_floor_meta(client, tid, unreleased_pid)
-            unreleased_info = {
-                "checked": True,
-                "pid": unreleased_pid,
-                "file_commit_ts": file_ts,
-                "file_commit_time": format_beijing_time(file_ts) if file_ts else None,
-                "floor_meta": meta,
-            }
-            if meta is None:
-                print(f"[未实装] 未读到楼层 pid={unreleased_pid}，跳过")
-                unreleased_info["reason"] = "floor_not_found"
-            else:
-                floor_ts = _as_int(meta.get("last_edit"), 0)
-                file_recent = file_ts > 0 and (now - file_ts) <= WINDOW_48H
-                floor_recent = floor_ts > 0 and (now - floor_ts) <= WINDOW_48H
-                unreleased_info.update({"file_recent_48h": file_recent, "floor_recent_48h": floor_recent})
-                print(
-                    f"[未实装] pid={unreleased_pid} 文件最近提交={unreleased_info['file_commit_time']} "
-                    f"(48h内={file_recent})，楼层最后编辑={format_beijing_time(floor_ts) if floor_ts else '未知'} "
-                    f"(48h内={floor_recent})"
-                )
-                if file_recent and not floor_recent:
-                    rel = relative_posix(unreleased_md)
-                    if dry_run:
-                        print(f"[计划] edit_unreleased --tid {tid} --pid {unreleased_pid} --md {rel}")
-                    else:
-                        with spacer.write(f"edit_unreleased pid={unreleased_pid}"):
-                            run_script(
-                                "edit_unreleased.py",
-                                ["--tid", tid, "--pid", str(unreleased_pid), "--md", rel, *cookie_args],
-                            )
-                    summary["operations"].append(f"edit_unreleased:{unreleased_pid}")
-                    unreleased_info["edited"] = True
-                else:
-                    unreleased_info["reason"] = "window_not_matched"
-        summary["unreleased"] = unreleased_info
-
-        # 4) 目录.json 最后一个正文 md 的同步检查（逻辑同未实装；楼层发布时间须在 30 天内）
-        #    若第一步执行了发新回复操作（add_chapter），则跳过本检查
-        print("[4/5] 检查 目录.json 最后一个正文 md 是否需要在 48 小时窗口内同步（发布时间须在 30 天内）")
-        last_chapter_info: Dict[str, Any] = {"checked": False, "edited": False}
-        if added:
-            print("[末章] 第一步已执行发新回复操作，跳过最后一个正文 md 检查")
-            last_chapter_info.update(
-                {"skipped": True, "reason": "new_reply_performed", "added": list(added)}
-            )
-        else:
-            last_chapter = find_last_chapter_entry(catalog)
-            if last_chapter is None:
-                print("[末章] 目录.json 中未找到正文条目，跳过")
-                last_chapter_info["reason"] = "catalog_entry_missing"
-            else:
-                last_entry, last_md_name = last_chapter
-                last_md_path = folder / last_md_name
-                if not str(last_entry.get("pid", "")).isdigit():
-                    print(f"[末章] {last_md_name} 缺少有效 pid，跳过")
-                    last_chapter_info.update({"md": last_md_name, "reason": "invalid_pid"})
-                elif not last_md_path.is_file():
-                    print(f"[末章] Markdown 文件不存在：{last_md_path}，跳过")
-                    last_chapter_info.update({"md": last_md_name, "reason": "file_not_found"})
-                else:
-                    last_pid = int(last_entry["pid"])
-                    file_ts = git_last_commit_ts(last_md_path)
-                    meta = read_floor_meta(client, tid, last_pid)
-                    last_chapter_info = {
-                        "checked": True,
-                        "md": last_md_name,
-                        "pid": last_pid,
-                        "file_commit_ts": file_ts,
-                        "file_commit_time": format_beijing_time(file_ts) if file_ts else None,
-                        "floor_meta": meta,
-                    }
-                    if meta is None:
-                        print(f"[末章] 未读到楼层 pid={last_pid}，跳过")
-                        last_chapter_info["reason"] = "floor_not_found"
-                    else:
-                        post_ts = _as_int(meta.get("post_ts"), 0)
-                        floor_ts = _as_int(meta.get("last_edit"), 0)
-                        post_recent_30d = post_ts > 0 and (now - post_ts) <= WINDOW_30D
-                        last_chapter_info.update(
-                            {
-                                "post_time": format_beijing_time(post_ts) if post_ts else None,
-                                "post_recent_30d": post_recent_30d,
-                            }
-                        )
-                        if not post_recent_30d:
-                            print(
-                                f"[末章] pid={last_pid} 发布时间={format_beijing_time(post_ts) if post_ts else '未知'}"
-                                "，距今超过 30 天或无法判断，跳过"
-                            )
-                            last_chapter_info["reason"] = (
-                                "post_older_than_30d" if post_ts > 0 else "post_time_unknown"
-                            )
-                        else:
-                            file_recent = file_ts > 0 and (now - file_ts) <= WINDOW_48H
-                            floor_recent = floor_ts > 0 and (now - floor_ts) <= WINDOW_48H
-                            last_chapter_info.update(
-                                {"file_recent_48h": file_recent, "floor_recent_48h": floor_recent}
-                            )
-                            print(
-                                f"[末章] md={last_md_name} pid={last_pid} "
-                                f"文件最近提交={last_chapter_info['file_commit_time']} (48h内={file_recent})，"
-                                f"楼层最后编辑={format_beijing_time(floor_ts) if floor_ts else '未知'} "
-                                f"(48h内={floor_recent})"
-                            )
-                            if file_recent and not floor_recent:
-                                rel = relative_posix(last_md_path)
-                                if dry_run:
-                                    print(f"[计划] 编辑末章楼层 --tid {tid} --pid {last_pid} --md {rel}")
-                                else:
-                                    with spacer.write(f"edit_last_chapter {last_md_name} pid={last_pid}"):
-                                        run_script(
-                                            "nga_post.py",
-                                            ["edit", "--tid", tid, "--pid", str(last_pid), "--md", rel, *cookie_args],
-                                        )
-                                summary["operations"].append(f"edit_last_chapter:{last_md_name}:{last_pid}")
-                                last_chapter_info["edited"] = True
-                            else:
-                                last_chapter_info["reason"] = "window_not_matched"
-        summary["last_chapter"] = last_chapter_info
-
-        # 5) 审核状态回查（仅当以上发帖/编辑操作均未执行）
+        # 3) 审核状态回查（仅当以上发帖/编辑操作均未执行）
         if not summary["operations"]:
-            print("[5/5] 未执行发帖/编辑操作，开始审核状态回查")
+            print("[3/3] 未执行发帖/编辑操作，开始审核状态回查")
             targets: List[Tuple[str, Path, int]] = []
             seen_pids = set()
             candidates: List[Tuple[str, Optional[Path]]] = []
@@ -542,7 +354,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     summary["operations"].append(f"audit_edit:{md_path.name}:{pid}")
             summary["audit_results"] = audit_results
         else:
-            print(f"[5/5] 本次已执行写操作 {summary['operations']}，跳过审核状态回查")
+            print(f"[3/3] 本次已执行写操作 {summary['operations']}，跳过审核状态回查")
 
         summary["base_url"] = base_url
         sys.stdout.buffer.write(
