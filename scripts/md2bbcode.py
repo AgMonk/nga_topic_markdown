@@ -41,6 +41,8 @@ LINK_RE = re.compile(
 )
 # 仅有 pid 参数的 NGA 楼层链接 → [pid=xxx]标题[/pid]
 NGA_PID_LINK_RE = re.compile(r"^https?://[^/?#]+/read\.php\?pid=(\d+)$", re.I)
+# 仅有 tid 参数的官方主题链接（绝对或站内相对路径）→ [tid=xxx]标题[/tid]
+NGA_TID_LINK_RE = re.compile(r"^(?:https?://[^/?#]+)?/read\.php\?tid=(\d+)$", re.I)
 AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
 CODE2_RE = re.compile(r"``([^`]+)``")
 CODE1_RE = re.compile(r"`([^`]+)`")
@@ -62,7 +64,9 @@ def md2bbscode(md: str, preserve_escapes: bool = False) -> str:
     """将 Markdown 字符串转换为 NGA BBCode。"""
     ctx = _Context(normalize_lines(md), 0, [], preserve_escapes)
     _parse_blocks(ctx)
-    return "\n".join(ctx.result)
+    result = "\n".join(ctx.result)
+    # 连续两个及以上换行缩减为一个
+    return re.sub(r"\n{2,}", "\n", result)
 
 
 def normalize_lines(text: str) -> List[str]:
@@ -528,11 +532,15 @@ def _parse_inline(text: str, preserve_escapes: bool = False) -> str:
 
     # 处理链接: [text](url) 和 [text](url "title") — 忽略 title
     # 目标若是只有 pid 的楼层链接（…/read.php?pid=N），输出 [pid=N]text[/pid]
+    # 目标若是只有 tid 的官方主题链接（…/read.php?tid=N），输出 [tid=N]text[/tid]
     def _link_repl(m: re.Match) -> str:
         text, url = m.group(1), m.group(2)
         pid_match = NGA_PID_LINK_RE.match(url)
         if pid_match:
             return f"[pid={pid_match.group(1)}]{text}[/pid]"
+        tid_match = NGA_TID_LINK_RE.match(url)
+        if tid_match:
+            return f"[tid={tid_match.group(1)}]{text}[/tid]"
         return f"[url={url}]{text}[/url]"
 
     result = LINK_RE.sub(_link_repl, result)
