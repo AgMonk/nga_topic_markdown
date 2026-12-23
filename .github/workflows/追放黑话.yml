@@ -1,0 +1,51 @@
+name: 追放黑话
+
+on:
+  schedule:
+    # 北京时间每天 22:00（UTC+8）= UTC 14:00
+    - cron: "0 14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zhuifang-heihua
+  cancel-in-progress: false
+
+jobs:
+  daily-maintenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # 需要完整历史以读取 未实装.md 最后一次提交时间
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run 追放黑话
+        id: daily
+        env:
+          PYTHONIOENCODING: utf-8
+          NGA_COOKIE: ${{ secrets.ZHUI_FANG_HEI_HUA }}
+        run: python scripts/daily_workflow.py --tid 41437854
+
+      - name: Commit and push catalog changes
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "追放黑话/目录.json" "追放黑话/目录.md"
+          if git diff --cached --quiet; then
+            echo "No catalog changes to commit."
+            exit 0
+          fi
+          git commit -m "Update 目录 (自动增加章节)"
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
